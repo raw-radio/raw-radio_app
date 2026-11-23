@@ -1,7 +1,7 @@
 import React, { useCallback } from 'react'
 import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'react-native'
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import Logo from '../../src/assets/logo-wordmark.svg'
 import { PageContent } from '../../src/components/content'
 import { usePromoPage } from '../../src/hooks/useClientContent'

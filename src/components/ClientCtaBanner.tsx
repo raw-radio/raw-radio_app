@@ -7,7 +7,7 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import { useReducedMotion } from '../hooks/useReducedMotion'
 import { APP_SURFACE_BG_RAISED, SURFACE_BORDER_WIDTH, SURFACE_RADIUS } from '../utils/layout'
 

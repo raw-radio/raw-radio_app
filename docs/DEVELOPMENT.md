@@ -246,3 +246,106 @@ module, which is exactly the phase that used to fail.
 | `local.properties` / `.idea/` disappeared | expected — `prebuild --clean` wiped `android/`; re-run the script |
 | Sync works but "Run" builds all four ABIs | an old `gradle.properties` survived; re-run the script (§5) |
 | Everything fails after switching branches | `android/` is generated: `scripts/prepare-android-studio.sh` (it runs `prebuild --clean` for you) |
+
+---
+
+## 9. Web export (`raw-radio.ru`)
+
+The site is a **static Expo web export** (`web.output: "single"`, Metro). The export directory
+`dist/` is shipped by the monorepo's `infra/deploy-web-static.sh` — nothing here deploys anything.
+
+### Build
+
+```bash
+npm run build:web      # = clean:web + export + inject-preload
+npm run verify:web     # = bash scripts/verify-web-export.sh dist
+```
+
+`npm run build:web` expands to:
+
+```bash
+node -e "require('node:fs').rmSync('dist',{recursive:true,force:true})"
+EXPO_PUBLIC_API_URL= EXPO_PUBLIC_WS_URL= expo export --platform web --clear
+node scripts/inject-preload.mjs
+```
+
+Three things in that pipeline are load-bearing — **do not drop them**:
+
+1. **`rm -rf dist` + `--clear`.** Without them Metro reuses its cache and silently ignores the
+   changed `EXPO_PUBLIC_*` values, so a build meant to be same-origin can ship the absolute
+   `https://raw-radio.ru` URLs baked into the previous bundle. `scripts/verify-web-export.sh`
+   is the assertion that catches it (CI runs it; it must stay green).
+2. **Empty `EXPO_PUBLIC_API_URL` / `EXPO_PUBLIC_WS_URL`.** Empty ⇒ the app falls back to relative
+   URLs and works on any hostname. Never bake the production domain in.
+3. **`node scripts/inject-preload.mjs`.** The entry bundle is
+   `/_expo/static/js/web/entry-<contenthash>.js`; the hash changes every build, so the
+   `<link rel="preload" as="script">` hint cannot live in the template. The script reads the
+   finished `dist/index.html`, injects the hint before `</head>`, drops stale hints from an older
+   hash, and fails loudly if it cannot find the entry bundle. It is idempotent.
+   (`crossorigin` is deliberately **omitted** — the injected `<script>` has no `crossorigin`, so a
+   preload with it would use a different credentials mode and download the bundle twice.)
+
+### `public/index.html` — the boot splash
+
+`app/public/index.html` is the export template (`public/` = `EXPO_PUBLIC_FOLDER`). Expo takes it and
+substitutes `%WEB_TITLE%`, then injects the favicon `<link>` and the entry `<script … defer>` into it.
+With `output: "single"` the current export emits **no** `.css` files at all — the styles ship inside
+the JS bundle, so there is no bundle-CSS `<link>` today (Expo would add one if a build ever emitted
+CSS). `app/+html.tsx` is **ignored** with `output: "single"` — do not use it.
+
+The template carries a branded boot screen (`#rr-splash`) so a cold visit paints RAW Radio instead
+of a white page while the bundle downloads. Rules that must hold:
+
+- `#rr-splash` is a **sibling** of `#root`, never a wrapper — `#root` stays empty until React mounts,
+  and the splash never touches React's container.
+- The **`expo-reset`** `<style>` block (full-height `html`/`body`, `overflow: hidden`, `#root` flex)
+  must stay — without it the RN layout collapses.
+- The hider is the external **`public/splash.js`** (`/splash.js`). Inline `<script>` is impossible:
+  production CSP is `script-src 'self' 'wasm-unsafe-eval' blob:` — no `'unsafe-inline'`.
+  Inline `<style>` is fine (`style-src 'self' 'unsafe-inline'`).
+- No external images (`img-src 'self' data:`) — the logo mark is inline SVG (DOM, not a request).
+- `splash.js` hides the splash on the first **painted** child of `#root` (MutationObserver, plus
+  `load` / `visibilitychange` re-checks), and has two timers: 8 s → soft hint, 25 s → error hint
+  with a reload link. The splash is never left hanging and never leaves the visitor on a white page.
+  At **8 s** (and again at 25 s) a `#root` that *has* children whose box is still 0×0 is treated as
+  "the app is there, it just measures wrong" and the splash is hidden **forcibly** — that is the
+  property that guarantees the splash can never end up eating a live app. The page behind it is
+  `#0d0d0d` (set in `expo-reset`), so even that path cannot flash white.
+  `prefers-reduced-motion` disables the equalizer animation and the fade.
+- The two CI scripts touch **different files**, so their relative order is irrelevant:
+  `verify-web-export.sh` only scans the Metro bundles (`_expo/**/*.js`) and
+  `inject-preload.mjs` only rewrites `index.html`. What *does* matter is
+  **Inject → Verify boot shell**: the boot-shell assertions in
+  `.github/workflows/web-export.yml` require **exactly one** script preload, which only exists after
+  the injector ran. Locally, always build through `npm run build:web` (clean → export → inject); a
+  bare `expo export` leaves `dist/index.html` without the preload hints.
+
+### What the export must contain
+
+`scripts/verify-web-export.sh` checks the bundles + `sw.js` / `robots.txt` / `copyright.html`.
+`scripts/inject-preload.mjs` warns if `expo-reset`, `#root` or `/splash.js` went missing. CI
+(`.github/workflows/web-export.yml`) runs both before uploading the artifact.
+
+### Icon fonts — deep imports are load-bearing (fixed)
+
+`@expo/vector-icons` has a barrel entry (`@expo/vector-icons` → `build/IconsLazy.js`) that
+statically `require`s all **15** icon families (19 `.ttf` files —
+`FontAwesome5`/`FontAwesome6` ship three weights each), so importing anything through it drags every
+family's `.ttf` into `dist/assets`. Measured before the fix: **19 fonts, ~3.9 MB**, of which ~3.5 MB
+was never requested by the browser — pure deploy / CI-artifact weight (only `Ionicons.ttf` is
+actually fetched at runtime).
+
+**Fixed:** all call sites use the deep path
+
+```ts
+import Ionicons from '@expo/vector-icons/Ionicons'
+```
+
+in 13 files. Result: **19 → 1 `.ttf`**, `dist` **6.8 → 2.8 MB**. `scripts/inject-preload.mjs`
+relies on this too — it preloads `Ionicons.<hash>.ttf` and warns (not fails) if it finds zero or
+more than one such file.
+
+⚠️ **Do not reintroduce barrel imports.** A single `import { Ionicons } from '@expo/vector-icons'`
+(or `from '@expo/vector-icons/build/Icons'`) silently brings back ~3.5 MB of unused fonts — no
+build error, no warning, only a bigger artifact and a missing/ambiguous font preload.
+

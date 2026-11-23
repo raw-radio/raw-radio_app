@@ -1,7 +1,7 @@
 import React, { useCallback } from 'react'
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native'
 import { Stack, useRouter } from 'expo-router'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import Logo from '../../assets/logo-wordmark.svg'
 import { APP_SURFACE_BG } from '../../utils/layout'
 import { BlockRenderer } from './BlockRenderer'

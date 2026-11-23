@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <title>%WEB_TITLE%</title>
+    <meta
+      name="description"
+      content="RAW Radio — интернет-радио. Живые эфиры, диджей-сеты и подстанции по жанрам."
+    />
+    <meta name="theme-color" content="#0D0D0D" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="RAW Radio" />
+    <meta property="og:title" content="RAW Radio" />
+    <meta
+      property="og:description"
+      content="Интернет-радио RAW Radio: живые эфиры, диджей-сеты и подстанции по жанрам."
+    />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="RAW Radio" />
+    <meta
+      name="twitter:description"
+      content="Интернет-радио RAW Radio: живые эфиры, диджей-сеты и подстанции по жанрам."
+    />
+
+    <!--
+      The `react-native-web` recommended style reset:
+      https://necolas.github.io/react-native-web/docs/setup/#root-element
+      DO NOT REMOVE — without it the RN layout collapses (no full-height body/root).
+    -->
+    <style id="expo-reset">
+      /* These styles make the body full-height */
+      html,
+      body {
+        height: 100%;
+      }
+      /*
+        Dark page background. `#rr-splash` covers the viewport anyway, but if it
+        is ever hidden onto an empty `#root` (the 8 s / 25 s fallbacks in
+        /splash.js) the page behind must not flash white.
+      */
+      html,
+      body {
+        background-color: #0d0d0d;
+      }
+      /* These styles disable body scrolling if you are using <ScrollView> */
+      body {
+        overflow: hidden;
+      }
+      /* These styles make the root element full-height */
+      #root {
+        display: flex;
+        height: 100%;
+        flex: 1;
+      }
+    </style>
+
+    <!--
+      Branded boot screen. Pure HTML + CSS, no external assets: it paints on the
+      very first HTML parse, so the visitor sees RAW Radio instead of a white
+      screen while the ~0.7 MB (gzip) JS bundle downloads and hydrates.
+
+      Constraints it obeys (production CSP):
+        • no inline <script>  (script-src has no 'unsafe-inline') → the hider is
+          the external, same-origin /splash.js;
+        • no external images (img-src 'self' data:) → the mark is inline SVG,
+          which is DOM, not an image request.
+
+      `#rr-splash` is a SIBLING of `#root`, never a wrapper: `#root` stays empty
+      until React mounts, and nothing here touches React's container.
+    -->
+    <style id="rr-splash-style">
+      #rr-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background-color: #0d0d0d;
+        color: #f5f5f5;
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -webkit-tap-highlight-color: transparent;
+        transition:
+          opacity 0.32s ease,
+          visibility 0s linear 0.32s;
+        opacity: 1;
+        visibility: visible;
+      }
+
+      /* Faded out — still in the DOM, but inert and not clickable. */
+      #rr-splash.rr-splash--hidden {
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+      }
+
+      /* Fully removed from layout once the fade finished (no stacking surprises). */
+      #rr-splash.rr-splash--gone {
+        display: none;
+      }
+
+      #rr-splash .rr-splash__inner {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        padding: 24px;
+        text-align: center;
+      }
+
+      #rr-splash .rr-splash__mark {
+        display: block;
+        width: 92px;
+        height: 92px;
+      }
+
+      #rr-splash .rr-splash__wordmark {
+        font-size: 26px;
+        font-weight: 800;
+        letter-spacing: 0.22em;
+        line-height: 1;
+        text-transform: uppercase;
+        text-indent: 0.22em;
+        color: #f5f5f5;
+      }
+
+      #rr-splash .rr-splash__wordmark span {
+        color: #ff6b35;
+      }
+
+      #rr-splash .rr-splash__bars {
+        display: flex;
+        align-items: flex-end;
+        gap: 4px;
+        height: 22px;
+      }
+
+      #rr-splash .rr-splash__bars i {
+        display: block;
+        width: 4px;
+        height: 100%;
+        border-radius: 2px;
+        background-color: #ff6b35;
+        transform-origin: bottom center;
+        animation: rr-splash-eq 1.05s ease-in-out infinite;
+      }
+
+      #rr-splash .rr-splash__bars i:nth-child(2) {
+        animation-delay: 0.12s;
+      }
+      #rr-splash .rr-splash__bars i:nth-child(3) {
+        animation-delay: 0.24s;
+      }
+      #rr-splash .rr-splash__bars i:nth-child(4) {
+        animation-delay: 0.36s;
+      }
+      #rr-splash .rr-splash__bars i:nth-child(5) {
+        animation-delay: 0.48s;
+      }
+
+      @keyframes rr-splash-eq {
+        0%,
+        100% {
+          transform: scaleY(0.28);
+          opacity: 0.55;
+        }
+        50% {
+          transform: scaleY(1);
+          opacity: 1;
+        }
+      }
+
+      /* Shown by /splash.js only if the app has not mounted in time. */
+      #rr-splash .rr-splash__hint {
+        margin: 4px 0 0;
+        max-width: 34ch;
+        font-size: 13px;
+        line-height: 1.45;
+        color: #a3a3a3;
+      }
+
+      #rr-splash .rr-splash__hint[hidden] {
+        display: none;
+      }
+
+      #rr-splash .rr-splash__hint a {
+        color: #ff6b35;
+        text-decoration: none;
+        border-bottom: 1px solid currentColor;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #rr-splash {
+          transition: none;
+        }
+        #rr-splash .rr-splash__bars i {
+          animation: none;
+          transform: scaleY(0.6);
+          opacity: 0.8;
+        }
+      }
+    </style>
+
+    <!--
+      Splash hider — external on purpose (inline <script> is blocked by the CSP).
+      Same-origin, tiny, fails silent: if it never loads, the CSS above still
+      paints the splash and it simply stays until the app mounts over it.
+    -->
+    <script src="/splash.js" defer></script>
+  </head>
+
+  <body>
+    <!-- Boot screen. Sibling of #root — see the comment above. -->
+    <div id="rr-splash" role="status" aria-live="polite" aria-label="Загрузка RAW Radio">
+      <div class="rr-splash__inner">
+        <svg
+          class="rr-splash__mark"
+          viewBox="0 0 96 96"
+          width="92"
+          height="92"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <circle cx="48" cy="48" r="45" fill="none" stroke="#FF6B35" stroke-width="1.5" opacity="0.25" />
+          <circle cx="48" cy="48" r="33" fill="none" stroke="#FF6B35" stroke-width="2" opacity="0.5" />
+          <circle cx="48" cy="48" r="21" fill="none" stroke="#FF6B35" stroke-width="2.5" opacity="0.8" />
+          <circle cx="48" cy="48" r="8" fill="#FF6B35" />
+        </svg>
+
+        <div class="rr-splash__wordmark">RAW <span>Radio</span></div>
+
+        <div class="rr-splash__bars" aria-hidden="true">
+          <i></i><i></i><i></i><i></i><i></i>
+        </div>
+
+        <p class="rr-splash__hint" id="rr-splash-hint" hidden>Загрузка занимает дольше обычного…</p>
+        <p class="rr-splash__hint" id="rr-splash-error" hidden>
+          Не удалось загрузить приложение. <a href="/">Обновить страницу</a>
+        </p>
+      </div>
+    </div>
+
+    <!-- Use static rendering with Expo Router to support running without JavaScript. -->
+    <noscript>
+      You need to enable JavaScript to run this app.
+    </noscript>
+    <!-- The root element for your Expo app. -->
+    <div id="root"></div>
+  </body>
+</html>

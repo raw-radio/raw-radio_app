@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef } from 'react'
 import { View, TouchableOpacity, StyleSheet } from 'react-native'
 import Slider from '@react-native-community/slider'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import { storage, STORAGE_KEYS } from '../hooks/useStorage'
 
 const VOLUME_SAVE_DEBOUNCE_MS = 500

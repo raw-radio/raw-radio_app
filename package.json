@@ -6,7 +6,10 @@
     "start": "expo start",
     "dev": "expo start",
     "android": "expo run:android",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "clean:web": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build:web": "npm run clean:web && EXPO_PUBLIC_API_URL= EXPO_PUBLIC_WS_URL= expo export --platform web --clear && node scripts/inject-preload.mjs",
+    "verify:web": "bash scripts/verify-web-export.sh dist"
   },
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",

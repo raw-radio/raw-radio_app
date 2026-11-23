@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native'
 import { Stack, useRouter } from 'expo-router'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import Logo from '../src/assets/logo-wordmark.svg'
 import { APP_SURFACE_BG, APP_SURFACE_BG_RAISED } from '../src/utils/layout'
 

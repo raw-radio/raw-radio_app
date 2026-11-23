@@ -17,7 +17,7 @@ import Animated, {
   withRepeat,
   withTiming,
 } from 'react-native-reanimated'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import { useRouter } from 'expo-router'
 import Logo from '../src/assets/logo-wordmark.svg'
 import { ANDROID_APP_DOWNLOAD_URL } from '../src/constants/androidAppDownload'

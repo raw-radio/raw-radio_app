@@ -37,6 +37,7 @@ on:
       - 'babel.config.js'
       - 'plugins/**'
       - 'scripts/verify-web-export.sh'
+      - 'scripts/inject-preload.mjs'
       - '.github/workflows/web-export.yml'
 
 permissions:
@@ -74,6 +75,34 @@ jobs:
       # Same-origin assertion — fails the build if the stale cache won.
       - name: Verify export (no absolute API URLs)
         run: bash scripts/verify-web-export.sh dist
+
+      # The entry bundle is content-hashed, so its `<link rel="preload">` hint has
+      # to be derived from the finished index.html. Skipping this step would ship
+      # an export whose preload (and therefore the first-paint win) is missing.
+      - name: Inject entry-bundle preload
+        run: node scripts/inject-preload.mjs dist
+
+      # Hard assertions on the boot shell: splash markup, exactly one preload, the
+      # RN reset, the external splash hider and the injected deferred entry script.
+      - name: Verify boot shell
+        run: |
+          set -euo pipefail
+          html=dist/index.html
+          grep -q 'id="rr-splash"' "$html"            || { echo "::error::splash markup missing"; exit 1; }
+          grep -q 'id="expo-reset"' "$html"           || { echo "::error::expo-reset styles missing"; exit 1; }
+          grep -q 'src="/splash.js"' "$html"          || { echo "::error::splash hider not referenced"; exit 1; }
+          test -f dist/splash.js                      || { echo "::error::dist/splash.js missing"; exit 1; }
+          test "$(grep -cE '<link[^>]*rel="preload"[^>]*as="script"' "$html")" -eq 1 \
+                                                      || { echo "::error::expected exactly one preload"; exit 1; }
+          # Two independent checks instead of one exact-string match: the
+          # attribute order/spacing of the injected <script> is Expo's business.
+          # (1) it points at the entry bundle; (2) that same tag is deferred,
+          # whichever order Expo puts the attributes in.
+          grep -qE '<script[^>]*src="[^"]*entry-[A-Za-z0-9_-]+\.js"[^>]*>' "$html" \
+                                                      || { echo "::error::entry script missing"; exit 1; }
+          grep -qE '<script[^>]*(entry-[A-Za-z0-9_-]+\.js[^>]*defer|defer[^>]*entry-)' "$html" \
+                                                      || { echo "::error::entry script is not deferred"; exit 1; }
+          echo "boot shell OK"
 
       - name: Package export
         run: tar -czf raw-radio-web.tar.gz -C dist .

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import QRCode from 'react-native-qrcode-svg'
 import { CONTENT, MONO_FONT } from '../theme'
 import type { BlockOf, PaymentMethod } from '../types'

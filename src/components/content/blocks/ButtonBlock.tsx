@@ -1,6 +1,6 @@
 import React, { useCallback } from 'react'
 import { Pressable, StyleSheet, Text } from 'react-native'
-import { Ionicons } from '@expo/vector-icons'
+import Ionicons from '@expo/vector-icons/Ionicons'
 import { CONTENT } from '../theme'
 import type { BlockOf } from '../types'
 import { openExternal } from '../utils'
