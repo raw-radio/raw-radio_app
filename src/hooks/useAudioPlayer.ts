@@ -12,7 +12,10 @@ import { storage, STORAGE_KEYS } from './useStorage'
 import { getTrackStreamUrl } from '../api/client'
 import { sanitizeMediaText } from '../utils/format'
 import { getArtworkUri } from '../utils/artwork'
-import { subscribeStationSwitch } from '../services/stationEvents'
+import { emitStationSwitch, subscribeStationSwitch } from '../services/stationEvents'
+import { enforceSingleQueueItem, withQueueMutation } from '../services/playerQueue'
+import { notifyUserPause, notifyUserPlay } from '../services/trackPlayerService'
+import { buildStreamUrl, parseSlugFromStreamUrl } from '../utils/streamUrl'
 import type { PlayerState, PlayerMode, OnDemandTrack, NowPlayingMeta } from '../types'
 
 const MAX_RETRY_DELAY = 30000
@@ -38,15 +41,27 @@ type TryPlayReason = 'user-play' | 'stop-track' | 'reconnect' | 'slug-change'
  * playback service does not implement:
  *   Play/Pause  ↔ Event.RemotePlay / Event.RemotePause
  *   Stop        ↔ Event.RemoteStop
- *   Skip*       ↔ Event.RemoteNext / Event.RemotePrevious
+ *
+ * The skip-to-next / skip-to-previous capabilities are deliberately NOT
+ * advertised anymore. The queue always holds a single live stream, so a "next"
+ * button cannot skip a track — it would be a control that permanently changes
+ * the station, an irreversible action far too easy to hit on a lock screen.
+ * Worse, the OS delivers `KEYCODE_MEDIA_NEXT` regardless of the advertised
+ * capabilities (MusicService.kt:onMediaKeyEvent emits BUTTON_SKIP_NEXT
+ * unconditionally), so there was a button whose only effect was an accidental
+ * station change. Hardware/AVRCP `RemoteNext` stays handled in the playback
+ * service — that path is now rate-limited in `src/services/stationSwitcher.ts`
+ * instead.
+ *
+ * Applied to BOTH `capabilities` and `notificationCapabilities`: on Android v5
+ * only `notificationCapabilities` builds the buttons and the player commands
+ * (`MusicService.updateOptions`, MusicService.kt:257-262), while `capabilities`
+ * is read solely as its fallback (an empty `notificationCapabilities` inherits
+ * it) — keeping the skip entries there would be dead config. (The native build
+ * here targets Android; on iOS the same list feeds MPRemoteCommandCenter, so the
+ * removal holds there as well.)
  */
-const NOTIFICATION_CAPABILITIES = [
-  Capability.Play,
-  Capability.Pause,
-  Capability.Stop,
-  Capability.SkipToNext,
-  Capability.SkipToPrevious,
-]
+const PLAYBACK_CAPABILITIES = [Capability.Play, Capability.Pause, Capability.Stop]
 
 /**
  * Builds the COMPLETE `TrackPlayer.updateOptions()` payload for a given
@@ -80,10 +95,18 @@ const NOTIFICATION_CAPABILITIES = [
 function buildPlayerOptions(appKilledPlaybackBehavior: AppKilledPlaybackBehavior) {
   return {
     android: { appKilledPlaybackBehavior },
-    capabilities: NOTIFICATION_CAPABILITIES,
-    notificationCapabilities: NOTIFICATION_CAPABILITIES,
+    capabilities: PLAYBACK_CAPABILITIES,
+    notificationCapabilities: PLAYBACK_CAPABILITIES,
   }
 }
+
+/**
+ * Invariant: the live queue holds exactly ONE item — see
+ * `services/playerQueue.ts` (`enforceSingleQueueItem`), which also decides WHICH
+ * item survives. It lives there because the playback service and `switchStation`
+ * need the same rule, and because every queue mutation in this app is serialized
+ * by that module's mutex.
+ */
 
 export function useAudioPlayer(currentSlug: string | undefined) {
   const [state, setState] = useState<PlayerState>('idle')
@@ -92,6 +115,12 @@ export function useAudioPlayer(currentSlug: string | undefined) {
   const [muted, setMuted] = useState(false)
   const [mode, setMode] = useState<PlayerMode>('radio')
   const [currentTrack, setCurrentTrack] = useState<OnDemandTrack | null>(null)
+  // Foreground flag as STATE, not only `appActiveRef`: the radio recovery chain
+  // must stop while the app is backgrounded (a rebuild there belongs to the
+  // headless playback service, see `src/services/trackPlayerService.ts`) and
+  // RESUME when the app comes back. A ref cannot re-run an effect, so this value
+  // is in the retry effect's deps and in the queue-ended subscription.
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active')
 
   const playbackState = usePlaybackState()
   const { position, duration } = useProgress(250)
@@ -191,10 +220,17 @@ export function useAudioPlayer(currentSlug: string | undefined) {
   // the post-resume false stall — this window is defence-in-depth, not the fix.
   const resumeGraceUntilRef = useRef(0)
 
-  const buildStreamUrl = useCallback((slug: string) => {
-    const base = process.env.EXPO_PUBLIC_API_URL || ''
-    return `${base}/${slug}.mp3`
-  }, [])
+  // Whether an audio-focus interruption (call, assistant, another app) is
+  // currently holding the player paused. While it is set the stall watchdog must
+  // not escalate: `useProgress` stops advancing for the whole call, and after
+  // STALL_TIMEOUT the watchdog would otherwise flip the UI to `error` and force a
+  // reconnect — in the middle of the call.
+  const duckActiveRef = useRef(false)
+
+  // `buildStreamUrl` is imported from `utils/streamUrl.ts`: the hook, the headless
+  // service and `switchStation` must derive the SAME URL for a slug (they compare
+  // URLs to decide whether a stream is already loaded), so a local copy is not an
+  // option — a divergence there means a needless teardown or a missed rebuild.
 
   /**
    * Switch `android.appKilledPlaybackBehavior` on the live player — the ONLY
@@ -279,7 +315,17 @@ export function useAudioPlayer(currentSlug: string | undefined) {
   // Map react-native-track-player state to PlayerState
   useEffect(() => {
     const ps = playbackState.state
+    // The state this event replaces. `isPlayingRef` is the user's intent and can
+    // lag behind the native transport (events fired while the JS thread was
+    // suspended are lost), so the last known native state is the second
+    // discriminator for "was this stream supposed to be playing?".
+    const previousState = playbackStateRef.current
     playbackStateRef.current = ps
+    const wasPlaying =
+      isPlayingRef.current ||
+      previousState === TrackPlayerState.Playing ||
+      previousState === TrackPlayerState.Buffering ||
+      previousState === TrackPlayerState.Loading
 
     if (modeRef.current === 'track') {
       // On-demand mode owns `state` itself (set in playTrack/stopTrack), but a
@@ -299,6 +345,11 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       setState('playing')
       setError(null)
       retryCountRef.current = 0
+      // Any interruption is over: a `duckActiveRef` left set (its duck-end event
+      // can be lost while the JS thread is suspended) would silence the watchdog
+      // and the AppState recovery for the rest of the session. Real audio flowing
+      // is the strongest proof that no interruption is in progress.
+      duckActiveRef.current = false
     } else if (ps === TrackPlayerState.Buffering || ps === TrackPlayerState.Loading) {
       setState('buffering')
     } else if (ps === TrackPlayerState.Paused) {
@@ -306,6 +357,34 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     } else if (ps === TrackPlayerState.Error) {
       setState('error')
       setError('Stream playback error')
+    } else if (ps === TrackPlayerState.Ended) {
+      // Live radio has no "the track finished": the chunked Icecast stream is
+      // endless, so `Ended` means the connection died *cleanly* — typically a
+      // proxy read timeout, which is indistinguishable from a normal EOF. Left
+      // unhandled it would keep the UI on "playing" with no sound and no
+      // recovery at all. Funnel it into the existing error → backoff →
+      // reconnecting chain instead of inventing another state machine: that
+      // chain re-loads the SAME station at the live edge via `tryPlay(url,
+      // 'reconnect')`. A stream that ends while the user is not listening is not
+      // a failure — it must not turn a paused session into an error screen.
+      if (wasPlaying) {
+        setError('Stream ended — reconnecting...')
+        setState('error')
+      }
+      // `TrackPlayerState.Stopped` is deliberately NOT handled here.
+      //
+      // `Stopped` is not an error signal: `TrackPlayer.reset()` is implemented
+      // as `stop()` → delay(300) → `clear()`, so EVERY load (station switch,
+      // reconnect, on-demand track) emits `PlaybackState{stopped}` while
+      // `isPlayingRef` is already true. Escalating it meant "error → backoff 2s →
+      // reset → stopped → error" on every single play — a sawtooth that also
+      // re-armed a reconnect after each successful load. And there is no
+      // legitimate unexpected stop left to catch: the user's stop mirrors the
+      // paused state synchronously in the RemoteStop handler, and the OS
+      // permanent-duck is mirrored in the RemoteDuck handler below.
+      // A hook-local "we are tearing down" flag cannot fix this either: the same
+      // `reset()` is performed by the playback service (`stationSwitcher`,
+      // live-edge resume), outside this instance's control.
     } else if (ps === TrackPlayerState.None || ps === TrackPlayerState.Ready) {
       if (isPlayingRef.current) {
         setState('buffering')
@@ -326,6 +405,7 @@ export function useAudioPlayer(currentSlug: string | undefined) {
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
       appActiveRef.current = nextState === 'active'
+      setAppActive(nextState === 'active')
       // Rebase the stall watchdog on EVERY transition, not only on the resumed
       // path for an OS-paused player. While backgrounded `useProgress(250)`
       // stops delivering position updates (its self-restarting `setTimeout`
@@ -357,7 +437,44 @@ export function useAudioPlayer(currentSlug: string | undefined) {
           // This keeps the watchdog's state check and the slug-change effect's
           // `intendsToPlay` honest right after a resume.
           playbackStateRef.current = playback.state
+
+          // Native truth first: buffering/playing audio means no interruption is
+          // in progress, so a `duckActiveRef` left set by a duck-START event whose
+          // end event never reached the suspended JS thread is cleared here. This
+          // must happen BEFORE the interruption guard below — that guard would
+          // otherwise keep the watchdog and this recovery silenced for the rest of
+          // the session.
+          const transportActive =
+            playback.state === TrackPlayerState.Playing ||
+            playback.state === TrackPlayerState.Buffering ||
+            playback.state === TrackPlayerState.Loading
+          if (transportActive) duckActiveRef.current = false
+
+          // Mirror the live transport into React state (N4). The backoff chain
+          // re-arms itself on every re-run while the state is `error` — and it
+          // re-runs exactly when `appActive` flips — so without this sync a
+          // background failure that the playback service has ALREADY recovered
+          // from would be answered by an extra destructive `tryPlay('reconnect')`
+          // on the very first foreground render: an audible 1–3 s gap on return
+          // to the app. Values are only "widened" (playing/buffering), never used
+          // to claim playback that is not there.
+          if (playback.state === TrackPlayerState.Playing) {
+            retryCountRef.current = 0
+            setError(null)
+            setState('playing')
+          } else if (
+            playback.state === TrackPlayerState.Buffering ||
+            playback.state === TrackPlayerState.Loading
+          ) {
+            setState('buffering')
+          }
+
           if (playback.state === TrackPlayerState.Paused) {
+            // Still inside an audio-focus interruption (call, assistant): the
+            // playback service owns the transport and rebuilds on release, so a
+            // foreground return during the call must not "recover" a stream the
+            // call legitimately paused.
+            if (duckActiveRef.current) return
             // A pause/stop that arrived during the async re-read must win: the
             // user's intent (`isPlayingRef`) can flip to false between the
             // handler entry above and this continuation, and resurrecting the
@@ -393,6 +510,7 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     const subscriptions = [
       TrackPlayer.addEventListener(Event.RemotePause, () => {
         isPlayingRef.current = false
+        duckActiveRef.current = false
         // Cancel any in-flight load: `tryPlay` / `playTrack` await the setup
         // promise before they start audio, and a notification pause issued in
         // that window must not be overwritten by the load they resume with (see
@@ -421,6 +539,7 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       }),
       TrackPlayer.addEventListener(Event.RemoteStop, () => {
         isPlayingRef.current = false
+        duckActiveRef.current = false
         // Same in-flight-load cancellation as RemotePause above.
         playRequestRef.current += 1
         // Same synchronous mirror as RemotePause above.
@@ -429,10 +548,97 @@ export function useAudioPlayer(currentSlug: string | undefined) {
         // Stopped: same kill-time semantics as a pause.
         void applyAppKilledBehavior(AppKilledPlaybackBehavior.StopPlaybackAndRemoveNotification)
       }),
+      // Audio-focus interruptions. The playback service applies the transport
+      // change (`pause()` for a transient duck, `stop()` for a permanent one);
+      // without a mirror here the hook would keep `isPlayingRef = true` and the
+      // backoff chain / watchdog would "recover" a session the OS (or another
+      // app) just ended — i.e. radio playing again after a phone call took the
+      // focus away permanently.
+      TrackPlayer.addEventListener(Event.RemoteDuck, (event) => {
+        if (event.permanent) {
+          // Mirrored exactly like RemoteStop: the session is gone, the user has
+          // to press play again.
+          duckActiveRef.current = false
+          isPlayingRef.current = false
+          playRequestRef.current += 1
+          playbackStateRef.current = TrackPlayerState.Stopped
+          setState('paused')
+          void applyAppKilledBehavior(
+            AppKilledPlaybackBehavior.StopPlaybackAndRemoveNotification,
+          )
+          return
+        }
+        if (event.paused) {
+          // Transient interruption (call, assistant, another app's alert). The
+          // playback service resumes at the live edge when it ends, so the
+          // intent (`isPlayingRef`) is deliberately KEPT — only the state mirror
+          // and the watchdog baseline are updated, so a transient pause is not
+          // mistaken for a stall.
+          duckActiveRef.current = true
+          playbackStateRef.current = TrackPlayerState.Paused
+          lastProgressAtRef.current = Date.now()
+          resumeGraceUntilRef.current = Date.now() + WATCHDOG_INTERVAL
+          setState('paused')
+          return
+        }
+        // Duck over: the service re-joins the live edge, which takes a moment.
+        // Rebase the stall watchdog, otherwise a long call makes the first tick
+        // after the resume look like a 15 s stall and forces an extra rebuild.
+        duckActiveRef.current = false
+        lastProgressAtRef.current = Date.now()
+        resumeGraceUntilRef.current = Date.now() + WATCHDOG_INTERVAL
+      }),
     ]
 
     return () => subscriptions.forEach((subscription) => subscription.remove())
   }, [applyAppKilledBehavior])
+
+  /**
+   * The live stream reached the end of the single-item queue.
+   *
+   * For a chunked Icecast feed this is not "the track finished": it is the
+   * connection ending cleanly (proxy read timeout, dropped socket), so the
+   * stream is dead and must be rebuilt on the SAME station.
+   *
+   * `Event.PlaybackState` normally arrives first and the state mapping above
+   * funnels it into the existing backoff chain; this listener is the
+   * belt-and-braces for the case where that state event never reaches this JS
+   * instance (the native side emits both, but events fired while the JS thread
+   * was suspended are lost). It deliberately reuses the same chain (set `error`,
+   * the backoff effect re-loads via `tryPlay(url, 'reconnect')`) rather than
+   * issuing its own retry — two competing rebuild loops for one failure would
+   * only produce extra 1–3s gaps.
+   *
+   * Foreground-only on purpose: the headless playback service does the same
+   * recovery on its own timer (`src/services/trackPlayerService.ts`) and is not
+   * subject to the OS throttling that makes this hook unreliable with the screen
+   * off. Acting here in the background too would race that rebuild — hence the
+   * subscription itself is tied to `appActive`, mirroring the split
+   * "foreground → hook, background → service".
+   */
+  useEffect(() => {
+    if (!appActive) return
+
+    const subscription = TrackPlayer.addEventListener(Event.PlaybackQueueEnded, () => {
+      // On-demand mode owns its own end-of-queue handling (`stopTrack`).
+      if (modeRef.current === 'track') return
+      // A queue that ends while the user is not listening (paused / stopped) is
+      // not a failure — do not resurrect it. Same discriminators as the state
+      // mapping above (`PlaybackState` may or may not have preceded this event).
+      const previousState = playbackStateRef.current
+      const wasPlaying =
+        isPlayingRef.current ||
+        previousState === TrackPlayerState.Playing ||
+        previousState === TrackPlayerState.Buffering ||
+        previousState === TrackPlayerState.Loading
+      if (!wasPlaying) return
+
+      playbackStateRef.current = TrackPlayerState.Ended
+      setError('Stream ended — reconnecting...')
+      setState('error')
+    })
+    return () => subscription.remove()
+  }, [appActive])
 
   // Initialize TrackPlayer once.
   //
@@ -507,9 +713,9 @@ export function useAudioPlayer(currentSlug: string | undefined) {
 
       // Notification / lock-screen controls. The advertised capabilities mirror
       // the events handled by src/services/trackPlayerService.ts exactly:
-      // Play/Pause, Stop and SkipToNext/SkipToPrevious (RemoteNext/
-      // RemotePrevious). `notificationCapabilities` is the v5 replacement for
-      // the v3 `compactCapabilities`.
+      // Play/Pause and Stop (RemoteNext/RemotePrevious are NOT advertised — see
+      // `PLAYBACK_CAPABILITIES`). `notificationCapabilities` is the v5
+      // replacement for the v3 `compactCapabilities`.
       try {
         const behavior = appKilledBehaviorRef.current
         await TrackPlayer.updateOptions(buildPlayerOptions(behavior))
@@ -557,6 +763,18 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       try {
         const playback = await TrackPlayer.getPlaybackState()
         if (cancelled) return
+        // Snapshot taken BEFORE the probes below: `tryPlay` / `playTrack` bump
+        // `playRequestRef` synchronously, and a load that starts while this seed
+        // is awaiting would otherwise be overwritten by the stale snapshot
+        // (`currentUrlRef` back to the previous stream, so the slug-change guard
+        // re-loads it under the new selection).
+        const requestIdAtSeed = playRequestRef.current
+        // The slug this hook considered current when the probe started. The
+        // adoption below must only happen if nobody changed the selection while
+        // the probe was in flight — a station picked on the paused player (no
+        // load, so `playRequestRef` does not move) would otherwise be silently
+        // replaced by the stream still sitting in the native queue.
+        const prevSlugAtSeed = prevSlugRef.current
         // `hasQueueRef` / `currentUrlRef` are restored REGARDLESS of the
         // playback state: a paused session still owns a queue with a loaded URL,
         // and the tray now-playing must still be able to publish after a
@@ -566,12 +784,50 @@ export function useAudioPlayer(currentSlug: string | undefined) {
           TrackPlayer.getActiveTrackIndex(),
         ])
         if (cancelled) return
-        if (activeIndex !== undefined || active?.url) hasQueueRef.current = true
-        // Record which stream is already loaded: the persisted station slug
-        // commonly resolves a few ms after the mount, and if it points at the
-        // stream that is already on air, re-loading it would be a pointless
-        // (and audible) teardown.
-        if (active?.url) currentUrlRef.current = active.url
+
+        if (requestIdAtSeed === playRequestRef.current) {
+          if (activeIndex !== undefined || active?.url) hasQueueRef.current = true
+          // Record which stream is already loaded: the persisted station slug
+          // commonly resolves a few ms after the mount, and if it points at the
+          // stream that is already on air, re-loading it would be a pointless
+          // (and audible) teardown.
+          if (active?.url) currentUrlRef.current = active.url
+
+          // Reconcile the hook's notion of "the current station" with what the
+          // native player actually holds.
+          //
+          // The slug normally comes from the `currentSlug` prop (backed by the
+          // persisted selection). When that storage was lost — app reinstalled,
+          // storage cleared, the write raced a kill — the prop falls back to
+          // `main` while the inherited playback service can still be streaming,
+          // say, `rock`. Every transport action that derives its URL from the
+          // hook's own bookkeeping (`pause()` → `play()`, `stopTrack()`, the
+          // backoff reconnect) would then silently land on `/main.mp3` — an
+          // unrequested station change. Adopt the native station instead.
+          //
+          // Only the internal refs are written: the `currentSlug` prop belongs to
+          // `useSubstations`, and the UI is told about the adoption with
+          // `emitStationSwitch` below (which mirrors it read-only — no storage
+          // write, the native stream is not a user selection).
+          // `parseSlugFromStreamUrl` returns `null` for on-demand track URLs, so
+          // a playing track never renames the radio station.
+          const nativeSlug =
+            modeRef.current === 'radio' ? parseSlugFromStreamUrl(active?.url) : null
+          const slugUnchanged = prevSlugRef.current === prevSlugAtSeed
+          if (nativeSlug && nativeSlug !== prevSlugAtSeed && slugUnchanged) {
+            savedSlugRef.current = nativeSlug
+            // Treated as already-reacted-to: if the prop later catches up to the
+            // same slug, that is not a station switch (it is the very stream on
+            // air) and must not trigger a reload.
+            prevSlugRef.current = nativeSlug
+            // Tell the UI which station is really on air, otherwise the screen
+            // keeps the `main` fallback highlighted while `rock` plays. Emitted
+            // AFTER the refs are updated: this hook's own subscriber recognises
+            // the echo (slug + url already mirrored) and does not touch the
+            // play/pause intent of the inherited session.
+            emitStationSwitch({ slug: nativeSlug, url: active?.url ?? buildStreamUrl(nativeSlug) })
+          }
+        }
 
         // Arm the JS-side "intent" ONLY when no explicit play/pause intent has
         // been registered while this seed was in flight. Otherwise a user action
@@ -690,6 +946,14 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     async (url: string, reason: TryPlayReason) => {
       // Invalidate any in-flight request: this one is now the newest.
       const requestId = ++playRequestRef.current
+      // Drop a retry armed by an earlier failure. Every load goes through here,
+      // so without this a stale backoff timer survived a successful play and
+      // fired a second, redundant rebuild 2–30 s later (exactly the "extra gap
+      // out of nowhere" this hook is not supposed to produce).
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
       // Publish the newest requested URL SYNCHRONOUSLY, before the first await.
       //
       // `currentUrlRef` doubles as "what this instance is targeting right now",
@@ -768,6 +1032,9 @@ export function useAudioPlayer(currentSlug: string | undefined) {
             currentUrlRef.current = url
             isPlayingRef.current = true
             playbackStateRef.current = nativeState
+            // A stream that is already loaded and playing proves no interruption
+            // is in progress; a stale duck flag must not keep the watchdog quiet.
+            duckActiveRef.current = false
             // Already playing/buffering: leave the watchdog baseline and
             // `progressSeenRef` untouched so a genuinely frozen stream stays
             // detectable (the watchdog recovers it via a destructive retry).
@@ -787,25 +1054,41 @@ export function useAudioPlayer(currentSlug: string | undefined) {
         progressSeenRef.current = false
         setState('loading')
 
-        await TrackPlayer.reset()
-        if (requestId !== playRequestRef.current) return
-        await TrackPlayer.add({
-          id: url,
-          url,
-          title: NOW_PLAYING_FALLBACK,
-          artist: NOW_PLAYING_FALLBACK,
-          artwork: getArtworkUri(),
+        // The whole mutation sequence runs under the global queue lock: the
+        // background service and `switchStation` rebuild the same native queue,
+        // and an interleaved `clear(A) < add(B) < add(A)` leaves two items (or an
+        // audio stream that belongs to a station the UI no longer shows).
+        await withQueueMutation(async () => {
+          await TrackPlayer.reset()
+          if (requestId !== playRequestRef.current) return
+          await TrackPlayer.add({
+            id: url,
+            url,
+            title: NOW_PLAYING_FALLBACK,
+            artist: NOW_PLAYING_FALLBACK,
+            artwork: getArtworkUri(),
+          })
+          if (requestId !== playRequestRef.current) return
+          hasQueueRef.current = true
+          // `reset()` + `add()` above cleared the tray back to the fallback, so
+          // the dedup cache must be invalidated or the real metadata (unchanged
+          // since the previous load) would never be restored.
+          publishedNowPlayingRef.current = null
+          // A now-playing update that arrived before the first play must not be
+          // lost: publish the latest known metadata now that a queue exists.
+          void publishNowPlaying()
+          // Single-item invariant before audio starts: a rebuild racing the
+          // background service (or an interleaved earlier `add`) can leave a
+          // second left-over item, and ExoPlayer would advance to it on the next
+          // clean EOF — i.e. switch station behind the user's back. `url` is
+          // passed so the item we are loading is the one that survives.
+          await enforceSingleQueueItem(url)
+          if (requestId !== playRequestRef.current) return
+          await TrackPlayer.play()
         })
-        if (requestId !== playRequestRef.current) return
-        hasQueueRef.current = true
-        // `reset()` + `add()` above cleared the tray back to the fallback, so
-        // the dedup cache must be invalidated or the real metadata (unchanged
-        // since the previous load) would never be restored.
-        publishedNowPlayingRef.current = null
-        // A now-playing update that arrived before the first play must not be
-        // lost: publish the latest known metadata now that a queue exists.
-        void publishNowPlaying()
-        await TrackPlayer.play()
+        // A load the user (or the recovery chain) drove succeeded: any interruption
+        // was over by definition.
+        duckActiveRef.current = false
       } catch (err: any) {
         if (requestId !== playRequestRef.current) return
         setError(err.message || 'Playback error')
@@ -823,6 +1106,12 @@ export function useAudioPlayer(currentSlug: string | undefined) {
   const play = useCallback(async () => {
     retryCountRef.current = 0
     setError(null)
+    // Explicit user play: lift the headless service's "user asked for silence"
+    // intent, otherwise a late `PlaybackError`/`PlaybackQueueEnded` would be
+    // ignored there (see `notifyUserPlay` / the guard in `runRecovery`). Also
+    // clears a stale interruption flag — pressing play means play.
+    notifyUserPlay()
+    duckActiveRef.current = false
 
     // In on-demand mode `play` must restart the CURRENT track, not the radio
     // stream: `mode`/`currentTrack` — and the PlayerBar + tray metadata that
@@ -835,17 +1124,27 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       return
     }
 
-    const slug = currentSlug || 'main'
-    savedSlugRef.current = slug
-    const url = buildStreamUrl(slug)
+    // `savedSlugRef` — not the prop: it is seeded at mount ("the hook's target")
+    // and kept equal to the prop by the slug-change effect, but after a lost
+    // selection the prop can still be the `main` fallback while the stream on air
+    // (adopted at mount, see the init seed) is a different station. `play()` must
+    // resume what the user is listening to, not switch stations. The ref is never
+    // empty (mount seed), so no `currentSlug`/`'main'` chain is needed here.
+    const url = buildStreamUrl(savedSlugRef.current)
     await tryPlay(url, 'user-play')
-  }, [currentSlug, buildStreamUrl, tryPlay, currentTrack])
+  }, [tryPlay, currentTrack])
 
   const pause = useCallback(async () => {
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
     }
+    // An explicit pause ends any interruption bookkeeping: the user is in charge.
+    duckActiveRef.current = false
+    // Mirror the intent into the headless service: without this, a paused session
+    // would be "recovered" by its background timer (the service only sees the
+    // notification/headset events, not taps on the in-app button).
+    notifyUserPause()
     // Cancel any in-flight load. `tryPlay()` waits for `setupPlayer()` before it
     // resets/adds/plays, and `playTrack()` does the same; without this bump a
     // pause issued during that window was overwritten by the resumed load (which
@@ -895,8 +1194,9 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     retryCountRef.current = 0
     // After an on-demand track, switching substation must switch the stream back
     // to radio — the slug-change effect handles that via `prevSlugRef` +
-    // `intendsToPlay` (`isPlayingRef` is set below, before any await).
-    savedSlugRef.current = currentSlug || 'main'
+    // `intendsToPlay` (`isPlayingRef` is set below, before any await). Nothing to
+    // write here: `savedSlugRef` already holds the current target (see the mount
+    // adoption in the init seed), and it is what `stopTrack` will reload.
     setCurrentTrack(track)
     setState('loading')
     // Playing intent: a kill must not stop the on-demand track either.
@@ -915,20 +1215,28 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       if (setupPromiseRef.current) await setupPromiseRef.current
       if (requestId !== playRequestRef.current) return
 
-      await TrackPlayer.reset()
-      if (requestId !== playRequestRef.current) return
-      await TrackPlayer.add({
-        id: track.id,
-        url,
-        title: track.title,
-        artist: track.artist || undefined,
-        duration: track.duration || undefined,
-        // Tracks have no artwork of their own — fall back to the app logo.
-        artwork: getArtworkUri(),
+      // Same queue lock as `tryPlay`: the sequence is a mutation of the shared
+      // single-item queue (see `services/playerQueue.ts`).
+      await withQueueMutation(async () => {
+        await TrackPlayer.reset()
+        if (requestId !== playRequestRef.current) return
+        await TrackPlayer.add({
+          id: track.id,
+          url,
+          title: track.title,
+          artist: track.artist || undefined,
+          duration: track.duration || undefined,
+          // Tracks have no artwork of their own — fall back to the app logo.
+          artwork: getArtworkUri(),
+        })
+        if (requestId !== playRequestRef.current) return
+        hasQueueRef.current = true
+        // Same single-item invariant as `tryPlay`, keeping the track we just
+        // added (the background service may have rebuilt the queue in parallel).
+        await enforceSingleQueueItem(url)
+        if (requestId !== playRequestRef.current) return
+        await TrackPlayer.play()
       })
-      if (requestId !== playRequestRef.current) return
-      hasQueueRef.current = true
-      await TrackPlayer.play()
       if (requestId !== playRequestRef.current) return
       setState('playing')
     } catch (err: any) {
@@ -936,7 +1244,7 @@ export function useAudioPlayer(currentSlug: string | undefined) {
       setError(err.message || 'Track playback error')
       setState('error')
     }
-  }, [currentSlug, applyAppKilledBehavior])
+  }, [applyAppKilledBehavior])
 
   // Publish the current `playTrack` to `play()` (declared earlier).
   playTrackRef.current = playTrack
@@ -949,11 +1257,15 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     setCurrentTrack(null)
     setError(null)
     retryCountRef.current = 0
+    duckActiveRef.current = false
+    // Back to the radio stream on the user's command — the service must be allowed
+    // to recover it again.
+    notifyUserPlay()
 
     const slug = savedSlugRef.current
     const url = buildStreamUrl(slug)
     await tryPlay(url, 'stop-track')
-  }, [buildStreamUrl, tryPlay])
+  }, [tryPlay])
 
   // When track ends, return to radio
   useEffect(() => {
@@ -1002,24 +1314,54 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     [publishNowPlaying],
   )
 
-  // Reconnect on error with exponential backoff
+  // Reconnect on error with exponential backoff.
+  //
+  // Foreground only (`appActive` is in the deps): with the screen off the timers
+  // are throttled and the headless playback service owns recovery — two drivers
+  // rebuilding one stream is how a two-item queue appears. Being a dep, the flag
+  // also makes the chain RESUME on the return to the foreground: the state is
+  // still `error`, so the effect re-arms the retry it could not run.
   useEffect(() => {
     if (modeRef.current === 'track') return
+    if (!appActive) {
+      // Backgrounded: the headless service owns recovery, so a retry this hook
+      // already armed is dropped instead of firing from a throttled timer behind
+      // the service's back. The budget (`retryCountRef`) is kept — the chain
+      // resumes with it on return to the foreground.
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+      return
+    }
     if (state === 'error' && isPlayingRef.current) {
       const delay = Math.min(2000 * Math.pow(2, retryCountRef.current), MAX_RETRY_DELAY)
       retryCountRef.current += 1
 
       retryTimerRef.current = setTimeout(() => {
-        const slug = currentSlug || 'main'
-        const url = buildStreamUrl(slug)
+        // Same reasoning as `play()`: reconnect the station this hook adopted
+        // (which may differ from the prop after a lost selection), never a
+        // different one. The ref is never empty (mount seed).
+        const url = buildStreamUrl(savedSlugRef.current)
         tryPlay(url, 'reconnect')
       }, delay)
 
       if (retryCountRef.current > 3) {
         setState('reconnecting')
       }
+      return
     }
-  }, [state, currentSlug, buildStreamUrl, tryPlay])
+
+    // No longer in a failed/reconnecting state (e.g. the foreground re-read saw
+    // the stream playing again — see the AppState handler — or a load already
+    // recovered it): drop any retry this effect armed earlier. Without this the
+    // pending timer survived the state change and rebuilt a perfectly healthy
+    // stream 2–30 s later, which is exactly the "gap out of nowhere".
+    if (state !== 'reconnecting' && retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+  }, [state, appActive, tryPlay])
 
   // Safety net: buffering timeout
   useEffect(() => {
@@ -1044,6 +1386,10 @@ export function useAudioPlayer(currentSlug: string | undefined) {
     const id = setInterval(() => {
       if (!isPlayingRef.current || modeRef.current === 'track') return
       if (!appActiveRef.current) return
+      // An audio-focus interruption (call, assistant) can last minutes: the
+      // stream is legitimately frozen, not stalled. Escalating here would put the
+      // UI in `error` and reconnect the stream mid-call.
+      if (duckActiveRef.current) return
       if (retryTimerRef.current) return
       // Grace window right after a foreground resume (see the AppState handler):
       // the resumed stream has not had a chance to report progress again, and
@@ -1129,17 +1475,26 @@ export function useAudioPlayer(currentSlug: string | undefined) {
 
     // `tryPlay` awaits setup itself, so no pre-setup deferral is needed.
     void tryPlay(url, 'slug-change')
-  }, [currentSlug, buildStreamUrl, tryPlay, intendsToPlay])
+  }, [currentSlug, tryPlay, intendsToPlay])
 
-  // Sync with station switches made outside React — the notification's
-  // Previous/Next buttons are handled by the headless playback service
-  // (`stationSwitcher.ts`), which already rebuilt the native queue and persisted
-  // the new slug. Mirror that into the refs so the incoming `currentSlug` prop
+  // Sync with station switches made outside React — hardware / Bluetooth /
+  // wired-headset media keys (AVRCP `RemoteNext` / `RemotePrevious`) are handled
+  // by the headless playback service (`stationSwitcher.ts`). The notification and
+  // the lock screen deliberately expose no prev/next buttons anymore (see
+  // `PLAYBACK_CAPABILITIES`), so this is the only remaining source of such a
+  // switch. The service has already rebuilt the native queue and persisted the
+  // new slug. Mirror that into the refs so the incoming `currentSlug` prop
   // change is recognised as "already loaded" (no second reset/add/play) and the
   // UI reflects the new station. Entering radio mode also drops any on-demand
   // track, since the service switched the queue to a live stream.
   useEffect(() => {
     return subscribeStationSwitch(({ slug, url }) => {
+      // Echo of our own adoption (mount reconciliation emits the station that is
+      // already on air). The refs are already synced and the inherited session
+      // may well be PAUSED — forcing `isPlayingRef = true` / `state = 'playing'`
+      // here would flip a paused stream into "playing" with no sound.
+      if (slug === savedSlugRef.current && url === currentUrlRef.current) return
+
       if (modeRef.current === 'track') {
         setMode('radio')
         modeRef.current = 'radio'

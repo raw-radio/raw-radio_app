@@ -107,8 +107,8 @@ export function SubstationSelector({ substations, currentSlug, onSelect }: Props
   const desiredSlugRef = useRef(currentSlug)
   /**
    * Set only from a user tap: `true` makes the *next* centre scroll animated.
-   * Everything else (first layout, cold start, remount, notification prev/next)
-   * leaves it `false` and snaps instantly. Consumed once per scroll.
+   * Everything else (first layout, cold start, remount, a hardware media-key
+   * switch) leaves it `false` and snaps instantly. Consumed once per scroll.
    */
   const animateNextRef = useRef(false)
 
